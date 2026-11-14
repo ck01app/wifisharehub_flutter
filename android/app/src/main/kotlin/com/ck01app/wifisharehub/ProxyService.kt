@@ -1,0 +1,170 @@
+package com.ck01app.wifisharehub
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.ck01app.wifisharehub.proxy.NettyProxyServer
+
+class ProxyService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.ck01app.wifisharehub.proxy.START"
+        const val ACTION_STOP = "com.ck01app.wifisharehub.proxy.STOP"
+        const val EXTRA_PORT = "port"
+        const val CHANNEL_ID = "proxy_service_channel"
+        const val NOTIFICATION_ID = 1001
+
+        @Volatile var isRunning: Boolean = false
+            private set
+        @Volatile var actualPort: Int? = null
+            private set
+
+        // 保存熱點資訊供 MethodChannel 查詢
+        @Volatile var hotspotSsid: String? = null
+        @Volatile var hotspotPassword: String? = null
+        @Volatile var hotspotIp: String? = null
+
+        // 目前運行中的 Netty 實例，供 MainActivity.getStatus 查詢 clients
+        @Volatile var activeServer: NettyProxyServer? = null
+            private set
+    }
+
+    private var proxyServer: NettyProxyServer? = null
+    private var hotspotManager: HotspotManager? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                val port = intent.getIntExtra(EXTRA_PORT, 8080)
+                startProxy(port)
+            }
+            ACTION_STOP -> {
+                stopProxy()
+                stopSelf()
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startProxy(port: Int) {
+        if (isRunning) return
+
+        try {
+            val notification = buildNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+
+            hotspotManager = HotspotManager(applicationContext)
+            hotspotManager?.startHotspot { info, error ->
+                if (error != null) {
+                    Log.e("ProxyService", "Hotspot failed", error)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return@startHotspot
+                }
+                if (info != null) {
+                    hotspotSsid = info.ssid
+                    hotspotPassword = info.password
+                    hotspotIp = info.ip
+
+                    // 熱點啟動成功後，再啟動 Netty
+                    val server = NettyProxyServer(applicationContext)
+                    val ok = server.start(port)
+                    if (ok) {
+                        proxyServer = server
+                        activeServer = server
+                        isRunning = true
+                        actualPort = port
+                        Log.d("ProxyService", "Proxy & Hotspot fully started")
+                    } else {
+                        Log.e("ProxyService", "Netty start failed")
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("ProxyService", "Exception starting proxy", e)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    private fun stopProxy() {
+        hotspotManager?.stopHotspot()
+        hotspotManager = null
+        hotspotSsid = null
+        hotspotPassword = null
+        hotspotIp = null
+
+        // 先清空靜態入口，避免 MainActivity 在 server 關閉過程中讀到半死狀態
+        activeServer = null
+        proxyServer?.stop()
+        proxyServer = null
+        isRunning = false
+        actualPort = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    override fun onDestroy() {
+        stopProxy()
+        super.onDestroy()
+    }
+
+    private fun buildNotification(): Notification {
+        val stopIntent = Intent(this, ProxyService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPending = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Wifi Share Hub")
+            .setContentText("Local proxy is running")
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setOngoing(true)
+            .addAction(0, "Stop", stopPending)
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Proxy Service",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Shows local proxy running status"
+            }
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.createNotificationChannel(channel)
+        }
+    }
+}
