@@ -49,6 +49,12 @@ class NettyProxyServer(
     companion object {
         private const val TAG = "NettyProxyServer"
     }
+    /**
+     * 與 Socks5ProxyServer 共用的 EventLoopGroup（clientGroup）。
+     * 必須在 start() 成功之後讀取；stop() 會一併關閉，因此 Socks5 需先於 Netty 停止。
+     */
+    val sharedEventLoopGroup: EventLoopGroup?
+        get() = clientGroup
 
     private var bossGroup: EventLoopGroup? = null
     private var workerGroup: EventLoopGroup? = null

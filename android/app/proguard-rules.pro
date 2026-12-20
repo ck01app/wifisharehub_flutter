@@ -13,3 +13,6 @@
 -keepclassmembers class * extends android.app.Service {
     public int onStartCommand(android.content.Intent, int, int);
 }
+# 步驟十一 Sub-step 6：hev-jni.c 的 JNI_OnLoad 以字串 FindClass 尋找此類別。
+# 被 R8 改名會導致 loadLibrary 直接 JNI_ERR。
+-keep class com.ck01app.wifisharehub.vpn.WifiShareVpnService { *; }

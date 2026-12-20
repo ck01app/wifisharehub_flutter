@@ -48,6 +48,16 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!-- 步驟十一 Sub-step 6：客戶端本地 VPN -->
+        <service
+            android:name=".vpn.WifiShareVpnService"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />

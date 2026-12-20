@@ -9,3 +9,4 @@
 
 const String kDefaultProxyIp = '192.168.49.1';
 const int kDefaultProxyPort = 8080;
+const int kDefaultSocks5Port = 1080;

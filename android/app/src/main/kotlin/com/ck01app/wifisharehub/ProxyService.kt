@@ -14,6 +14,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.ck01app.wifisharehub.proxy.ClientTracker
 import com.ck01app.wifisharehub.proxy.NettyProxyServer
+import com.ck01app.wifisharehub.proxy.Socks5ProxyServer
 
 class ProxyService : Service() {
 
@@ -23,6 +24,7 @@ class ProxyService : Service() {
         const val EXTRA_PORT = "port"
         const val CHANNEL_ID = "proxy_service_channel"
         const val NOTIFICATION_ID = 1001
+        private const val SOCKS5_PORT = 1080
 
         @Volatile var isRunning: Boolean = false
             private set
@@ -46,6 +48,7 @@ class ProxyService : Service() {
     }
 
     private var proxyServer: NettyProxyServer? = null
+    private var socks5Server: Socks5ProxyServer? = null
     private var clientTracker: ClientTracker? = null
     private var hotspotManager: HotspotManager? = null
     private var hostNetworkMonitor: HostNetworkMonitor? = null
@@ -73,28 +76,24 @@ class ProxyService : Service() {
 
     private fun startProxy(port: Int) {
         if (isRunning) return
-
         try {
             val notification = buildNotification()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
                     notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
                 )
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-
             // 步驟十一：先建立 tracker，稍後傳給 Netty（未來也傳給 Socks5）
             val tracker = ClientTracker().also { it.start() }
             clientTracker = tracker
-
             // 步驟十一：監控 VPN 出口狀態
             hostNetworkMonitor = HostNetworkMonitor(applicationContext) { isVpn ->
                 vpnActive = isVpn
             }.also { it.start() }
-
             hotspotManager = HotspotManager(applicationContext)
             hotspotManager?.startHotspot { info, error ->
                 if (error != null) {
@@ -107,12 +106,31 @@ class ProxyService : Service() {
                     hotspotSsid = info.ssid
                     hotspotPassword = info.password
                     hotspotIp = info.ip
-
                     // 熱點啟動成功後，再啟動 Netty
                     val server = NettyProxyServer(applicationContext, tracker)
                     val ok = server.start(port)
                     if (ok) {
                         proxyServer = server
+                        // 步驟十一 Sub-step 6：啟動 SOCKS5（Client 本地 VPN 的上游）。
+                        // 與 Netty 共用同一個 EventLoopGroup 與 ClientTracker。
+                        val group = server.sharedEventLoopGroup
+                        if (group == null) {
+                            Log.e("ProxyService", "No shared EventLoopGroup; SOCKS5 not started")
+                        } else {
+                            val socks = Socks5ProxyServer(
+                                eventLoopGroup = group,
+                                clientTracker = tracker,
+                                bindIp = info.ip,
+                                bindPort = SOCKS5_PORT,
+                                context = applicationContext,
+                            )
+                            if (socks.start()) {
+                                socks5Server = socks
+                                Log.d("ProxyService", "SOCKS5 started on ${info.ip}:$SOCKS5_PORT")
+                            } else {
+                                Log.e("ProxyService", "SOCKS5 start failed; client VPN will not work")
+                            }
+                        }
                         activeTracker = tracker
                         isRunning = true
                         actualPort = port
@@ -137,19 +155,19 @@ class ProxyService : Service() {
         hotspotSsid = null
         hotspotPassword = null
         hotspotIp = null
-
         // 先清空靜態入口，避免 MainActivity 在 server 關閉過程中讀到半死狀態
         activeTracker = null
+        // 步驟十一 Sub-step 6：Socks5 與 Netty 共用 EventLoopGroup，必須先停 Socks5
+        socks5Server?.stop()
+        socks5Server = null
         proxyServer?.stop()
         proxyServer = null
         clientTracker?.stop()
         clientTracker = null
-
         // 步驟十一：停止 VPN 狀態監控，並清除旗標
         hostNetworkMonitor?.stop()
         hostNetworkMonitor = null
         vpnActive = false
-
         isRunning = false
         actualPort = null
         stopForeground(STOP_FOREGROUND_REMOVE)

@@ -1,23 +1,33 @@
 package com.ck01app.wifisharehub
 
+import android.app.Activity
 import android.content.Intent
+import android.net.VpnService
 import android.os.Build
 import androidx.annotation.NonNull
+import com.ck01app.wifisharehub.vpn.WifiShareVpnService
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
-
     private val proxyChannelName = "com.ck01app.wifisharehub/proxy"
     private val wifiJoinChannelName = "com.ck01app.wifisharehub/wifi_join"
+    private val vpnChannelName = "com.ck01app.wifisharehub/vpn"
+    private val vpnStatusChannelName = "com.ck01app.wifisharehub/vpn_status"
 
     // 與 Activity 同生命週期；applicationContext 內部已使用避免洩漏
     private lateinit var wifiJoinManager: WifiJoinManager
 
+    // ── VPN 授權流程暫存（等待系統同意彈窗返回）────────────────────────────
+    private var pendingVpnResult: MethodChannel.Result? = null
+    private var pendingVpnHostIp: String? = null
+    private var pendingVpnSocks5Port: Int = WifiShareVpnService.DEFAULT_SOCKS5_PORT
+    private var vpnEventSink: EventChannel.EventSink? = null
+
     override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-
         wifiJoinManager = WifiJoinManager(this)
 
         // ── Proxy Channel（既有邏輯，未變更） ──────────────────────
@@ -45,7 +55,6 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(mapOf("port" to port))
                     }
-
                     "stopProxy" -> {
                         val intent = Intent(this, ProxyService::class.java).apply {
                             action = ProxyService.ACTION_STOP
@@ -53,7 +62,6 @@ class MainActivity : FlutterActivity() {
                         startService(intent)
                         result.success(true)
                     }
-
                     "getStatus" -> {
                         result.success(
                             mapOf(
@@ -64,13 +72,11 @@ class MainActivity : FlutterActivity() {
                                 "ip" to ProxyService.hotspotIp,
                                 "vpnActive" to ProxyService.vpnActive,
                                 "clients" to (
-                                        ProxyService.activeTracker?.getClients()
-                                            ?: emptyList<Map<String, Any>>()
+                                        ProxyService.activeTracker?.getClients() ?: emptyList<Any>()
                                         ),
                             ),
                         )
                     }
-
                     else -> result.notImplemented()
                 }
             }
@@ -91,7 +97,6 @@ class MainActivity : FlutterActivity() {
                             result.success(outcome)
                         }
                     }
-
                     "forget" -> {
                         val ssid = call.argument<String>("ssid")
                         if (ssid.isNullOrBlank()) {
@@ -102,9 +107,96 @@ class MainActivity : FlutterActivity() {
                             result.success(outcome)
                         }
                     }
-
                     else -> result.notImplemented()
                 }
             }
+
+        // ── VPN Channel（步驟十一 Sub-step 6）────────────────────────
+        // startVpn 成功回傳只代表「已送出啟動請求」；真正的 active 由
+        // EventChannel 推送，因為系統同意彈窗是非同步的。
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, vpnChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "startVpn" -> {
+                        val hostIp = call.argument<String>("hostIp")
+                        val socks5Port = call.argument<Int>("socks5Port")
+                            ?: WifiShareVpnService.DEFAULT_SOCKS5_PORT
+                        if (hostIp.isNullOrBlank()) {
+                            result.error("badArgs", "hostIp is required", null)
+                            return@setMethodCallHandler
+                        }
+                        if (pendingVpnResult != null) {
+                            result.error(
+                                "IN_PROGRESS",
+                                "A VPN start request is already pending",
+                                null,
+                            )
+                            return@setMethodCallHandler
+                        }
+                        // prepare() 回傳非 null 表示需要使用者同意（系統 VPN 授權彈窗）
+                        val consentIntent = VpnService.prepare(this@MainActivity)
+                        if (consentIntent != null) {
+                            pendingVpnResult = result
+                            pendingVpnHostIp = hostIp
+                            pendingVpnSocks5Port = socks5Port
+                            startActivityForResult(consentIntent, REQUEST_VPN_CONSENT)
+                        } else {
+                            WifiShareVpnService.start(this@MainActivity, hostIp, socks5Port)
+                            result.success(null)
+                        }
+                    }
+                    "stopVpn" -> {
+                        WifiShareVpnService.stop(this@MainActivity)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        // ── VPN 狀態 EventChannel ─────────────────────────────────
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, vpnStatusChannelName)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    vpnEventSink = events
+                    WifiShareVpnService.statusListener = { state, detail ->
+                        runOnUiThread {
+                            vpnEventSink?.success(mapOf("state" to state, "detail" to detail))
+                        }
+                    }
+                    // 立即補送目前狀態，避免 Dart 較晚訂閱時錯過 active
+                    events?.success(
+                        mapOf(
+                            "state" to if (WifiShareVpnService.isActive) "active" else "idle",
+                            "detail" to null,
+                        ),
+                    )
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    WifiShareVpnService.statusListener = null
+                    vpnEventSink = null
+                }
+            })
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQUEST_VPN_CONSENT) return
+        val result = pendingVpnResult ?: return
+        val hostIp = pendingVpnHostIp
+        val port = pendingVpnSocks5Port
+        pendingVpnResult = null
+        pendingVpnHostIp = null
+        if (resultCode == Activity.RESULT_OK && hostIp != null) {
+            WifiShareVpnService.start(this, hostIp, port)
+            result.success(null)
+        } else {
+            result.error("userDenied", "User denied VPN consent", null)
+        }
+    }
+
+    private companion object {
+        const val REQUEST_VPN_CONSENT = 4101
     }
 }
