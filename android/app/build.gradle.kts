@@ -6,7 +6,26 @@ plugins {
 android {
     namespace = "com.ck01app.wifisharehub"
     compileSdk = 37
-    ndkVersion = "30.0.16248370"
+    ndkVersion = "28.2.13676358"
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    defaultConfig {
+        // 你現有的 defaultConfig ...
+        externalNativeBuild {
+            cmake {
+                cppFlags += "-std=c++17"
+            }
+        }
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -49,4 +68,13 @@ flutter {
 
 dependencies {
     implementation("io.netty:netty-all:4.1.115.Final")
+}
+
+val vendorHevSocks5Tunnel by tasks.registering(Exec::class) {
+    workingDir = file("${projectDir}/scripts")
+    commandLine("bash", "vendor_hev_socks5_tunnel.sh")
+}
+
+tasks.matching { it.name.startsWith("configureCMake") }.configureEach {
+    dependsOn(vendorHevSocks5Tunnel)
 }
