@@ -14,7 +14,6 @@ import 'package:wifisharehub/features/client/presentation/client_manual_page.dar
 import 'package:wifisharehub/features/client/presentation/client_scan_page.dart';
 import 'package:wifisharehub/features/home/presentation/home_page.dart';
 import 'package:wifisharehub/features/host/presentation/host_active_page.dart';
-import 'package:wifisharehub/features/host/presentation/host_setup_page.dart';
 import 'package:wifisharehub/router/routes.dart';
 
 /// 建立應用程式的 GoRouter 實例。
@@ -35,13 +34,6 @@ GoRouter createAppRouter() {
         pageBuilder: (context, state) => MaterialPage(
           key: state.pageKey,
           child: const HomePage(),
-        ),
-      ),
-      GoRoute(
-        path: AppRoutes.hostSetupPath,
-        pageBuilder: (context, state) => MaterialPage(
-          key: state.pageKey,
-          child: const HostSetupPage(),
         ),
       ),
       GoRoute(
@@ -80,9 +72,6 @@ GoRouter createAppRouter() {
 ///
 /// 目前僅一條規則：當前平台不能作為 Host 時，
 /// 任何 /host/* 的導航一律改寫回首頁。
-///
-/// 未來要加的守衛（例如「Client 已連線時禁止再進掃描頁」）
-/// 都應該擴充在這個函式內，保持守衛邏輯的單一入口。
 String? _globalRedirect(BuildContext context, GoRouterState state) {
   final path = state.uri.path;
   final isHostPath = path.startsWith('/host');

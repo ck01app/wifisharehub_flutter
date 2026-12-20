@@ -1,18 +1,72 @@
 // lib/features/home/presentation/home_page.dart
 //
 // 首頁：Host / Client 雙大卡片。
-//
-// 本步驟只做 UI 與導航，不接 QR / 相機 / MethodChannel / l10n。
-// 底部保留 AdMob banner 佔位空間，未來接 SDK 時替換 _AdBannerPlaceholder 即可。
+// Host 卡片點擊前先確保權限；initState 靜默請求通知權限（HyperOS 窗口期）。
+
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
+import 'package:wifisharehub/core/permissions/permission_service.dart';
 import 'package:wifisharehub/core/platform/platform_capabilities.dart';
 import 'package:wifisharehub/router/routes.dart';
 
-class HomePage extends StatelessWidget {
+class HomePage extends StatefulWidget {
   const HomePage({super.key});
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  Timer? _notificationTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    // 延遲 1 秒，等 UI 穩定後靜默請求通知權限，
+    // 避開 HyperOS 安裝後 72 小時未請求導致靜默降級。
+    // 用可取消的 Timer，避免 widget 提前 dispose 時留下 pending timer。
+    _notificationTimer = Timer(const Duration(seconds: 1), () {
+      PermissionService.requestNotificationSilently();
+    });
+  }
+
+  @override
+  void dispose() {
+    _notificationTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _onStartHosting() async {
+    final error = await PermissionService.ensureHostPermissions();
+    if (!mounted) return;
+    if (error != null) {
+      await showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Permissions Required'),
+          content: Text(error),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                PermissionService.openSettings();
+              },
+              child: const Text('Open Settings'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+    context.go(AppRoutes.hostActivePath);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -35,7 +89,6 @@ class HomePage extends StatelessWidget {
         ],
       ),
       body: SafeArea(
-        // 頂部由 AppBar 處理；底部由 bottomNavigationBar 的 SafeArea 處理。
         top: false,
         bottom: false,
         child: SingleChildScrollView(
@@ -43,7 +96,6 @@ class HomePage extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Host 卡片
               _ActionCard(
                 icon: Icons.wifi_tethering,
                 accent: Colors.blueAccent,
@@ -52,15 +104,12 @@ class HomePage extends StatelessWidget {
                 buttonLabel: canHost
                     ? 'Start Hosting'
                     : 'Not supported on this platform',
-                onPressed: canHost
-                    ? () => context.go(AppRoutes.hostSetupPath)
-                    : null,
+                onPressed: canHost ? _onStartHosting : null,
                 footerNote: canHost
                     ? null
                     : 'Hosting is only available on Android.',
               ),
               const SizedBox(height: 16),
-              // Client 卡片
               _ActionCard(
                 icon: Icons.qr_code_scanner,
                 accent: Colors.greenAccent,
@@ -80,6 +129,8 @@ class HomePage extends StatelessWidget {
     );
   }
 }
+
+// ... _ActionCard 与 _AdBannerPlaceholder 保持不变 ...
 
 /// 首頁的可點擊大卡片。
 ///
