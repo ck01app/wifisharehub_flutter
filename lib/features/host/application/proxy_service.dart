@@ -38,6 +38,7 @@ class ProxyStatus {
     this.ssid,
     this.password,
     this.ip,
+    this.hostVpnActive = false,
     this.clients = const [],
   });
 
@@ -46,6 +47,11 @@ class ProxyStatus {
   final String? ssid;
   final String? password;
   final String? ip;
+
+  /// 步驟十一：Host 裝置目前是否以 VPN 作為網際網路出口。
+  /// 由原生層 HostNetworkMonitor 偵測後經 getStatus 回傳。
+  final bool hostVpnActive;
+
   final List<ProxyClient> clients;
 }
 
@@ -98,6 +104,7 @@ class MethodChannelProxyService implements ProxyService {
         ssid: result?['ssid'] as String?,
         password: result?['password'] as String?,
         ip: result?['ip'] as String?,
+        hostVpnActive: (result?['vpnActive'] as bool?) ?? false,
         clients: _parseClients(result?['clients']),
       );
     } on PlatformException catch (e) {

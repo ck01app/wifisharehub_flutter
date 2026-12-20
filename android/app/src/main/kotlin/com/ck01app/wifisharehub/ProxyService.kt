@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.ck01app.wifisharehub.proxy.ClientTracker
 import com.ck01app.wifisharehub.proxy.NettyProxyServer
 
 class ProxyService : Service() {
@@ -33,13 +34,21 @@ class ProxyService : Service() {
         @Volatile var hotspotPassword: String? = null
         @Volatile var hotspotIp: String? = null
 
-        // 目前運行中的 Netty 實例，供 MainActivity.getStatus 查詢 clients
-        @Volatile var activeServer: NettyProxyServer? = null
+        // 步驟十一：Host 是否使用 VPN 作為出口。
+        // 由 HostNetworkMonitor 經回呼更新；MainActivity.getStatus 讀取。
+        @Volatile var vpnActive: Boolean = false
+            private set
+
+        // 目前運行中的 Client 追蹤器，供 MainActivity.getStatus 查詢 clients。
+        // 步驟十一：HTTP 與未來的 SOCKS5 共用同一個 tracker。
+        @Volatile var activeTracker: ClientTracker? = null
             private set
     }
 
     private var proxyServer: NettyProxyServer? = null
+    private var clientTracker: ClientTracker? = null
     private var hotspotManager: HotspotManager? = null
+    private var hostNetworkMonitor: HostNetworkMonitor? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -77,6 +86,15 @@ class ProxyService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
 
+            // 步驟十一：先建立 tracker，稍後傳給 Netty（未來也傳給 Socks5）
+            val tracker = ClientTracker().also { it.start() }
+            clientTracker = tracker
+
+            // 步驟十一：監控 VPN 出口狀態
+            hostNetworkMonitor = HostNetworkMonitor(applicationContext) { isVpn ->
+                vpnActive = isVpn
+            }.also { it.start() }
+
             hotspotManager = HotspotManager(applicationContext)
             hotspotManager?.startHotspot { info, error ->
                 if (error != null) {
@@ -91,11 +109,11 @@ class ProxyService : Service() {
                     hotspotIp = info.ip
 
                     // 熱點啟動成功後，再啟動 Netty
-                    val server = NettyProxyServer(applicationContext)
+                    val server = NettyProxyServer(applicationContext, tracker)
                     val ok = server.start(port)
                     if (ok) {
                         proxyServer = server
-                        activeServer = server
+                        activeTracker = tracker
                         isRunning = true
                         actualPort = port
                         Log.d("ProxyService", "Proxy & Hotspot fully started")
@@ -121,9 +139,17 @@ class ProxyService : Service() {
         hotspotIp = null
 
         // 先清空靜態入口，避免 MainActivity 在 server 關閉過程中讀到半死狀態
-        activeServer = null
+        activeTracker = null
         proxyServer?.stop()
         proxyServer = null
+        clientTracker?.stop()
+        clientTracker = null
+
+        // 步驟十一：停止 VPN 狀態監控，並清除旗標
+        hostNetworkMonitor?.stop()
+        hostNetworkMonitor = null
+        vpnActive = false
+
         isRunning = false
         actualPort = null
         stopForeground(STOP_FOREGROUND_REMOVE)

@@ -66,5 +66,9 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+    <key>NSCameraUsageDescription</key>
+    <string>Scan the host QR code to join the Wi-Fi hotspot.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Connect to the host device on your local Wi-Fi to route your traffic through its proxy.</string>
 </dict>
 </plist>

@@ -22,11 +22,6 @@ class AppRoutes {
 
   // ─── Host ──────────────────────────────────────────────────
 
-  /// Host 設定頁（SSID / 密碼 / Port 設定）。
-  /// 僅 Android 可見，由 GoRouter redirect 守門。
-  static const String hostSetupPath = '/host/setup';
-  static const String hostSetupName = 'hostSetup';
-
   /// Host 分享中頁（顯示 QR Code + 前景服務狀態）。
   static const String hostActivePath = '/host/active';
   static const String hostActiveName = 'hostActive';

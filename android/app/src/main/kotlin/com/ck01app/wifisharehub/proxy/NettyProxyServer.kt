@@ -34,28 +34,26 @@ import io.netty.handler.codec.http.HttpUtil
 import io.netty.handler.codec.http.HttpVersion
 import java.net.Inet4Address
 import java.net.InetSocketAddress
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.TimeUnit
 
+/**
+ * 本地 HTTP/HTTPS Proxy 伺服器（Netty）。
+ *
+ * 步驟十一重構：Client 追蹤職責已抽離至 ClientTracker，
+ * 本類別只負責 HTTP CONNECT 與普通 HTTP 轉發。
+ * Socks5ProxyServer 與本類別共用同一個 ClientTracker 實例。
+ */
 class NettyProxyServer(
     private val context: Context,
+    private val clientTracker: ClientTracker,
 ) {
     companion object {
         private const val TAG = "NettyProxyServer"
-        private const val TTL_MS = 120_000L
-        private const val CLEANUP_INTERVAL_MS = 30_000L
     }
 
     private var bossGroup: EventLoopGroup? = null
     private var workerGroup: EventLoopGroup? = null
     private var clientGroup: EventLoopGroup? = null
     private var serverChannel: Channel? = null
-    private var cleanupExecutor: ScheduledExecutorService? = null
-
-    // key: IPv4 來源位址; value: 最後活動時間 epoch millis
-    private val clientRegistry = ConcurrentHashMap<String, Long>()
 
     fun start(port: Int): Boolean {
         if (serverChannel != null) {
@@ -67,8 +65,6 @@ class NettyProxyServer(
             workerGroup = NioEventLoopGroup()
             clientGroup = NioEventLoopGroup()
 
-            startCleanupScheduler()
-
             val bootstrap = ServerBootstrap()
                 .group(bossGroup, workerGroup)
                 .channel(NioServerSocketChannel::class.java)
@@ -79,7 +75,11 @@ class NettyProxyServer(
                         ch.pipeline().addLast(HttpServerCodec())
                         ch.pipeline().addLast(HttpObjectAggregator(10 * 1024 * 1024))
                         ch.pipeline().addLast(
-                            ProxyFrontendHandler(clientGroup!!, context, ::recordClientActivity)
+                            ProxyFrontendHandler(
+                                clientGroup!!,
+                                context,
+                                clientTracker::record,
+                            )
                         )
                     }
                 })
@@ -95,9 +95,6 @@ class NettyProxyServer(
     }
 
     fun stop() {
-        cleanupExecutor?.shutdownNow()
-        cleanupExecutor = null
-
         serverChannel?.close()?.sync()
         serverChannel = null
         bossGroup?.shutdownGracefully()
@@ -106,40 +103,7 @@ class NettyProxyServer(
         bossGroup = null
         workerGroup = null
         clientGroup = null
-
-        clientRegistry.clear()
         Log.d(TAG, "Proxy server stopped")
-    }
-
-    /**
-     * 回傳目前仍活躍的 Client 列表（已過濾 TTL、依 lastSeen 降序）。
-     * 每筆包含 "ip" (String) 與 "lastSeenEpochMs" (Long)。
-     */
-    fun getClients(): List<Map<String, Any>> {
-        val now = System.currentTimeMillis()
-        return clientRegistry.entries
-            .filter { now - it.value <= TTL_MS }
-            .sortedByDescending { it.value }
-            .map { mapOf("ip" to it.key, "lastSeenEpochMs" to it.value) }
-    }
-
-    private fun recordClientActivity(ip: String) {
-        clientRegistry[ip] = System.currentTimeMillis()
-    }
-
-    private fun startCleanupScheduler() {
-        val exec = Executors.newSingleThreadScheduledExecutor { r ->
-            Thread(r, "proxy-client-cleanup").apply { isDaemon = true }
-        }
-        exec.scheduleAtFixedRate({
-            try {
-                val cutoff = System.currentTimeMillis() - TTL_MS
-                clientRegistry.entries.removeIf { it.value < cutoff }
-            } catch (e: Exception) {
-                Log.e(TAG, "Client cleanup failed", e)
-            }
-        }, CLEANUP_INTERVAL_MS, CLEANUP_INTERVAL_MS, TimeUnit.MILLISECONDS)
-        cleanupExecutor = exec
     }
 
     private class ProxyFrontendHandler(
