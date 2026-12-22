@@ -104,8 +104,8 @@ target_compile_definitions(wifishare_vpn PRIVATE
         YAML_VERSION_MAJOR=0
         YAML_VERSION_MINOR=2
         YAML_VERSION_PATCH=5
-        PKGNAME="com/ck01app/wifisharehub/vpn"
-        CLSNAME="WifiShareVpnService"
+        PKGNAME=com/ck01app/wifisharehub/vpn
+        CLSNAME=WifiShareVpnService
 )
 
 target_link_libraries(wifishare_vpn

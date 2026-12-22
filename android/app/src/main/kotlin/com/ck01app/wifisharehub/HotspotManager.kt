@@ -40,8 +40,8 @@ class HotspotManager(private val context: Context) {
                 val ip = linkProperties.linkAddresses
                     .firstOrNull { it.address is Inet4Address }
                     ?.address?.hostAddress
-                if (ip != null && ip != wlanIp) {
-                    Log.d(TAG, "NetworkCallback found hotspot IP: $ip")
+                if (ip != null && ip != wlanIp && !ip.startsWith("10.")) {
+                    // 如果热点网段本身就是 10.x，可以注释掉这行或调整判断逻辑
                     detectedHotspotIp = ip
                 }
             }
@@ -135,7 +135,10 @@ class HotspotManager(private val context: Context) {
                 val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
                 for (ni in interfaces) {
                     if (ni.isLoopback || !ni.isUp) continue
-                    if (ni.name.startsWith("wlan0") || ni.name.startsWith("ccmni") || ni.name.startsWith("rmnet")) continue
+                    // 修改为：同时排除 tun 和 ppp 等 VPN 接口
+                    if (ni.name.startsWith("wlan0") || ni.name.startsWith("ccmni") ||
+                        ni.name.startsWith("rmnet") || ni.name.startsWith("tun") ||
+                        ni.name.startsWith("ppp")) continue
                     for (addr in ni.inetAddresses) {
                         if (addr is Inet4Address && !addr.isLoopbackAddress) {
                             val ip = addr.hostAddress ?: continue

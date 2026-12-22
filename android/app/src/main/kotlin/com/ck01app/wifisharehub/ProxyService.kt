@@ -8,6 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -37,12 +39,10 @@ class ProxyService : Service() {
         @Volatile var hotspotIp: String? = null
 
         // 步驟十一：Host 是否使用 VPN 作為出口。
-        // 由 HostNetworkMonitor 經回呼更新；MainActivity.getStatus 讀取。
         @Volatile var vpnActive: Boolean = false
             private set
 
         // 目前運行中的 Client 追蹤器，供 MainActivity.getStatus 查詢 clients。
-        // 步驟十一：HTTP 與未來的 SOCKS5 共用同一個 tracker。
         @Volatile var activeTracker: ClientTracker? = null
             private set
     }
@@ -52,6 +52,7 @@ class ProxyService : Service() {
     private var clientTracker: ClientTracker? = null
     private var hotspotManager: HotspotManager? = null
     private var hostNetworkMonitor: HostNetworkMonitor? = null
+    private var processBoundToHotspot: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -87,10 +88,8 @@ class ProxyService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-            // 步驟十一：先建立 tracker，稍後傳給 Netty（未來也傳給 Socks5）
             val tracker = ClientTracker().also { it.start() }
             clientTracker = tracker
-            // 步驟十一：監控 VPN 出口狀態
             hostNetworkMonitor = HostNetworkMonitor(applicationContext) { isVpn ->
                 vpnActive = isVpn
             }.also { it.start() }
@@ -106,6 +105,11 @@ class ProxyService : Service() {
                     hotspotSsid = info.ssid
                     hotspotPassword = info.password
                     hotspotIp = info.ip
+
+                    // 步驟十一：把進程默認網路綁到熱點（ap0），讓 inbound socket
+                    // 的回復包走熱點接口而不是 activeNetwork。
+                    val hotspotNetwork = bindProcessToHotspotNetwork(info.ip)
+
                     // 熱點啟動成功後，再啟動 Netty
                     val server = NettyProxyServer(applicationContext, tracker)
                     val ok = server.start(port)
@@ -120,7 +124,7 @@ class ProxyService : Service() {
                             val socks = Socks5ProxyServer(
                                 eventLoopGroup = group,
                                 clientTracker = tracker,
-                                bindIp = info.ip,
+                                bindIp = "0.0.0.0",
                                 bindPort = SOCKS5_PORT,
                                 context = applicationContext,
                             )
@@ -134,7 +138,10 @@ class ProxyService : Service() {
                         activeTracker = tracker
                         isRunning = true
                         actualPort = port
-                        Log.d("ProxyService", "Proxy & Hotspot fully started")
+                        Log.d(
+                            "ProxyService",
+                            "Proxy & Hotspot fully started (hotspot network bound=$processBoundToHotspot)"
+                        )
                     } else {
                         Log.e("ProxyService", "Netty start failed")
                         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -149,13 +156,65 @@ class ProxyService : Service() {
         }
     }
 
+    /**
+     * 將進程默認網路綁定到熱點（ap0）的 Network，並返回該 Network。
+     * 遍歷所有 network 的 LinkProperties，找到與 hotspotIp 對應的那個 network。
+     * 找不到時只記錄 warning，不阻塞後續流程。
+     */
+    private fun bindProcessToHotspotNetwork(hotspotIp: String): Network? {
+        try {
+            val cm = applicationContext.getSystemService(
+                Context.CONNECTIVITY_SERVICE
+            ) as ConnectivityManager
+            val hotspotNetwork = findHotspotNetwork(cm, hotspotIp)
+            if (hotspotNetwork == null) {
+                Log.w(
+                    "ProxyService",
+                    "hotspot network not found for $hotspotIp; " +
+                            "inbound replies may route via activeNetwork"
+                )
+                return null
+            }
+            val bound = cm.bindProcessToNetwork(hotspotNetwork)
+            if (bound) {
+                processBoundToHotspot = true
+                Log.d("ProxyService", "bindProcessToNetwork(hotspot $hotspotIp) -> true")
+            } else {
+                Log.w("ProxyService", "bindProcessToNetwork(hotspot $hotspotIp) -> false")
+            }
+            return hotspotNetwork
+        } catch (e: Exception) {
+            Log.w("ProxyService", "bindProcessToHotspotNetwork failed", e)
+            return null
+        }
+    }
+
+    /**
+     * 遍歷所有 Network，找到 LinkAddress 包含 hotspotIp 的那個。
+     */
+    private fun findHotspotNetwork(cm: ConnectivityManager, hotspotIp: String): Network? {
+        return try {
+            for (network in cm.allNetworks) {
+                val lp = cm.getLinkProperties(network) ?: continue
+                for (addr in lp.linkAddresses) {
+                    if (addr.address.hostAddress == hotspotIp) {
+                        return network
+                    }
+                }
+            }
+            null
+        } catch (e: Exception) {
+            Log.w("ProxyService", "findHotspotNetwork failed", e)
+            null
+        }
+    }
+
     private fun stopProxy() {
         hotspotManager?.stopHotspot()
         hotspotManager = null
         hotspotSsid = null
         hotspotPassword = null
         hotspotIp = null
-        // 先清空靜態入口，避免 MainActivity 在 server 關閉過程中讀到半死狀態
         activeTracker = null
         // 步驟十一 Sub-step 6：Socks5 與 Netty 共用 EventLoopGroup，必須先停 Socks5
         socks5Server?.stop()
@@ -164,10 +223,22 @@ class ProxyService : Service() {
         proxyServer = null
         clientTracker?.stop()
         clientTracker = null
-        // 步驟十一：停止 VPN 狀態監控，並清除旗標
         hostNetworkMonitor?.stop()
         hostNetworkMonitor = null
         vpnActive = false
+        // 步驟十一：解除進程默認網路的熱點綁定
+        if (processBoundToHotspot) {
+            try {
+                val cm = applicationContext.getSystemService(
+                    Context.CONNECTIVITY_SERVICE
+                ) as ConnectivityManager
+                cm.bindProcessToNetwork(null)
+                Log.d("ProxyService", "bindProcessToNetwork(null) restored")
+            } catch (e: Exception) {
+                Log.w("ProxyService", "bindProcessToNetwork(null) failed", e)
+            }
+            processBoundToHotspot = false
+        }
         isRunning = false
         actualPort = null
         stopForeground(STOP_FOREGROUND_REMOVE)

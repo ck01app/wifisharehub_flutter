@@ -1,13 +1,20 @@
 package com.ck01app.wifisharehub.vpn
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.VpnService
+import android.net.IpPrefix
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.io.File
+import java.net.InetAddress
 
 /**
  * 客戶端本地 VPN 服務（步驟十一 Sub-step 6）。
@@ -17,6 +24,9 @@ import java.io.File
  *
  * 原生層：hev-socks5-tunnel 2.20.0。JNI 方法由 hev-jni.c 的 JNI_OnLoad
  * 以 RegisterNatives 綁定到本類別（見 CMakeLists.txt 的 PKGNAME/CLSNAME）。
+ *
+ * 注意（HyperOS 2 / Android 14）：VpnService 若不是前台服務會被系統在
+ * 約 1 秒內銷毀，因此 startTunnel() 一開頭即 startForeground()。
  */
 class WifiShareVpnService : VpnService() {
 
@@ -37,6 +47,9 @@ class WifiShareVpnService : VpnService() {
         private const val SESSION_NAME = "Wifi Share Hub"
         private const val CONFIG_FILE_NAME = "vpn-config.yml"
         private const val LOG_FILE_NAME = "vpn-tunnel.log"
+
+        private const val CHANNEL_ID = "wifishare_vpn_tunnel"
+        private const val NOTIFICATION_ID = 4201
 
         /** 狀態事件回呼：(state, detail)。由 MainActivity 設定。 */
         @Volatile
@@ -73,6 +86,7 @@ class WifiShareVpnService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
     private var nativeLoaded = false
     private var startPending = false
+    private var foregroundStarted = false
 
     // ── JNI（由 hev-jni.c 的 JNI_OnLoad 綁定）──────────────────────────────
     private external fun TProxyStartService(configPath: String, fd: Int): Boolean
@@ -104,6 +118,11 @@ class WifiShareVpnService : VpnService() {
             return
         }
         startPending = true
+
+        // HyperOS / Android 14：VpnService 不是前台服務會被約 1 秒內銷毀。
+        // 先升前台，再進行任何建立 TUN 的動作。
+        promoteToForeground()
+
         emit("connecting")
 
         // 1) 建立系統 TUN（授權已由 MainActivity 的 VpnService.prepare 取得）
@@ -114,11 +133,18 @@ class WifiShareVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addDnsServer(TUN_DNS)
             .setBlocking(true)
-        // 排除本 App 自己的流量，避免 SOCKS5 上游連線被自己的 TUN 捕獲造成迴圈
+
+        // 硬排除：發往 Host SOCKS5 的流量完全不進 TUN，避免路由迴圈。
+        // API 33+ 才有 excludeRoute；Redmi Note 11T Pro 是 Android 14，支援。
         try {
-            builder.addDisallowedApplication(packageName)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                builder.excludeRoute(IpPrefix(InetAddress.getByName(hostIp), 32))
+                Log.d(TAG, "excludeRoute added for $hostIp/32")
+            } else {
+                Log.w(TAG, "excludeRoute unavailable on API ${Build.VERSION.SDK_INT}")
+            }
         } catch (e: Exception) {
-            Log.w(TAG, "addDisallowedApplication failed", e)
+            Log.w(TAG, "excludeRoute failed", e)
         }
 
         val pfd = try {
@@ -130,9 +156,7 @@ class WifiShareVpnService : VpnService() {
         if (pfd == null) {
             // 使用者未同意、或系統拒絕建立介面
             Log.e(TAG, "establish() returned null")
-            startPending = false
-            emit("failed", "tunnelFailed")
-            stopSelf()
+            failAndCleanup()
             return
         }
         tunInterface = pfd
@@ -200,6 +224,7 @@ class WifiShareVpnService : VpnService() {
         } catch (_: Exception) {
         }
         tunInterface = null
+        stopForegroundCompat()
         emit("failed", "tunnelFailed")
         stopSelf()
     }
@@ -219,6 +244,7 @@ class WifiShareVpnService : VpnService() {
         } catch (_: Exception) {
         }
         tunInterface = null
+        stopForegroundCompat()
         if (terminalState != null && wasRunning) emit(terminalState)
         stopSelf()
     }
@@ -246,6 +272,7 @@ class WifiShareVpnService : VpnService() {
         } catch (_: Exception) {
         }
         tunInterface = null
+        stopForegroundCompat()
         super.onDestroy()
     }
 
@@ -253,6 +280,69 @@ class WifiShareVpnService : VpnService() {
         if (nativeLoaded) return
         System.loadLibrary("wifishare_vpn")
         nativeLoaded = true
+    }
+
+    // ── 前台服務與通知 ────────────────────────────────────────────────
+    private fun promoteToForeground() {
+        if (foregroundStarted) return
+        try {
+            ensureNotificationChannel()
+            val notification = buildNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            foregroundStarted = true
+        } catch (e: Exception) {
+            // 前台升級失敗不應阻塞隧道；記錄後繼續。
+            Log.w(TAG, "startForeground failed; tunnel may be reclaimed by OS", e)
+        }
+    }
+
+    private fun stopForegroundCompat() {
+        if (!foregroundStarted) return
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
+        foregroundStarted = false
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = getSystemService(NotificationManager::class.java)
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "VPN Tunnel",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Shown while the local all-app tunnel is active."
+                setShowBadge(false)
+            }
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun buildNotification(): Notification {
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            Notification.Builder(this)
+        }
+        return builder
+            .setContentTitle("Wifi Share Hub")
+            .setContentText("All-app tunnel active")
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
     }
 
     /**

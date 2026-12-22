@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 /// 客戶端本地 VPN 狀態（步驟十一 Sub-step 6）。
 enum VpnTunnelState { idle, connecting, active, failed, revoked, stopped }
@@ -38,8 +39,16 @@ abstract class VpnTunnelService {
 
   Future<void> stop();
 
+  /// 開啟系統 VPN 設定頁（Sub-step 7 fallback bottom sheet 使用）。
+  Future<void> openVpnSettings();
+
   Stream<VpnTunnelEvent> get events;
 }
+
+/// 全域唯一的 VPN 服務實例（MethodChannel 封裝）。
+final vpnTunnelServiceProvider = Provider<VpnTunnelService>((ref) {
+  return MethodChannelVpnTunnelService();
+});
 
 class MethodChannelVpnTunnelService implements VpnTunnelService {
   MethodChannelVpnTunnelService({
@@ -87,6 +96,15 @@ class MethodChannelVpnTunnelService implements VpnTunnelService {
       throw VpnTunnelException(e.code, e.message);
     } on MissingPluginException catch (e) {
       throw VpnTunnelException('MISSING_PLUGIN', e.message);
+    }
+  }
+
+  @override
+  Future<void> openVpnSettings() async {
+    try {
+      await _channel.invokeMethod<void>('openVpnSettings');
+    } catch (_) {
+      // 設定頁打不開不影響連線；忽略。
     }
   }
 

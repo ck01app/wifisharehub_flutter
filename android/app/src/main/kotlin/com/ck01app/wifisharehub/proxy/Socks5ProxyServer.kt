@@ -32,6 +32,7 @@ import io.netty.handler.codec.socksx.v5.Socks5CommandStatus
 import io.netty.handler.codec.socksx.v5.Socks5CommandType
 import io.netty.handler.codec.socksx.v5.Socks5InitialRequest
 import io.netty.handler.codec.socksx.v5.Socks5InitialRequestDecoder
+import io.netty.handler.codec.socksx.v5.Socks5ServerEncoder
 import io.netty.util.ReferenceCountUtil
 import java.net.ConnectException
 import java.net.Inet4Address
@@ -78,8 +79,9 @@ class Socks5ProxyServer(
                 .childOption(ChannelOption.SO_KEEPALIVE, true)
                 .childHandler(object : ChannelInitializer<SocketChannel>() {
                     override fun initChannel(ch: SocketChannel) {
-                        ch.pipeline().addLast(Socks5InitialRequestDecoder())
-                        ch.pipeline().addLast(Socks5InitialRequestHandler())
+                        ch.pipeline().addLast("socks5ServerEncoder", Socks5ServerEncoder.DEFAULT)
+                        ch.pipeline().addLast("socks5InitialDecoder", Socks5InitialRequestDecoder())
+                        ch.pipeline().addLast("socks5InitialHandler", Socks5InitialRequestHandler())
                     }
                 })
 
@@ -112,6 +114,7 @@ class Socks5ProxyServer(
             ctx: ChannelHandlerContext,
             request: Socks5InitialRequest,
         ) {
+            Log.d(TAG, "Initial request received, methods=${request.authMethods()}")
             val noAuthOffered = request.authMethods().contains(Socks5AuthMethod.NO_AUTH)
             if (!noAuthOffered) {
                 ctx.writeAndFlush(

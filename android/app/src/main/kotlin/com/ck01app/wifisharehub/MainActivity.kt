@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
+import android.provider.Settings
 import androidx.annotation.NonNull
 import com.ck01app.wifisharehub.vpn.WifiShareVpnService
 import io.flutter.embedding.android.FlutterActivity
@@ -14,6 +15,7 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private val proxyChannelName = "com.ck01app.wifisharehub/proxy"
     private val wifiJoinChannelName = "com.ck01app.wifisharehub/wifi_join"
+    private val wifiEventsChannelName = "com.ck01app.wifisharehub/wifi_events"
     private val vpnChannelName = "com.ck01app.wifisharehub/vpn"
     private val vpnStatusChannelName = "com.ck01app.wifisharehub/vpn_status"
 
@@ -25,6 +27,7 @@ class MainActivity : FlutterActivity() {
     private var pendingVpnHostIp: String? = null
     private var pendingVpnSocks5Port: Int = WifiShareVpnService.DEFAULT_SOCKS5_PORT
     private var vpnEventSink: EventChannel.EventSink? = null
+    private var wifiEventSink: EventChannel.EventSink? = null
 
     override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -111,6 +114,23 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+        // ── Wi-Fi 事件 Channel（步驟十一 Sub-step 7）────────────────
+        // 目前僅推送 "lost"：已加入的 Host 熱點在連線期間中斷。
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, wifiEventsChannelName)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    wifiEventSink = events
+                    wifiJoinManager.onWifiLost = {
+                        runOnUiThread { wifiEventSink?.success("lost") }
+                    }
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    wifiJoinManager.onWifiLost = null
+                    wifiEventSink = null
+                }
+            })
+
         // ── VPN Channel（步驟十一 Sub-step 6）────────────────────────
         // startVpn 成功回傳只代表「已送出啟動請求」；真正的 active 由
         // EventChannel 推送，因為系統同意彈窗是非同步的。
@@ -147,6 +167,16 @@ class MainActivity : FlutterActivity() {
                     }
                     "stopVpn" -> {
                         WifiShareVpnService.stop(this@MainActivity)
+                        result.success(null)
+                    }
+                    // 步驟十一 Sub-step 7：開啟系統 VPN 設定頁（fallback bottom sheet 用）
+                    "openVpnSettings" -> {
+                        try {
+                            val intent = Intent(Settings.ACTION_VPN_SETTINGS)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(intent)
+                        } catch (_: Exception) {
+                        }
                         result.success(null)
                     }
                     else -> result.notImplemented()

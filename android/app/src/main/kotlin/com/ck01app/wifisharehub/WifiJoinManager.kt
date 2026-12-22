@@ -43,6 +43,8 @@ class WifiJoinManager(context: Context) {
     @Volatile private var activeCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var pendingJoinResult: ((String) -> Unit)? = null
     @Volatile private var joinGeneration: Long = 0L
+    /** 步驟十一 Sub-step 7：已加入的 Wi-Fi 在連線期間中斷時回呼。 */
+    @Volatile var onWifiLost: (() -> Unit)? = null
 
     fun join(ssid: String, password: String, onResult: (String) -> Unit) {
         // 若前次 join 未完成，先回報 unknown，避免 Flutter Future 永久卡死
@@ -104,20 +106,22 @@ class WifiJoinManager(context: Context) {
     }
 
     private fun cancelActive() {
-        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
-                as ConnectivityManager
-
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         // 解除 process 綁定（若先前有）
         try {
             cm.bindProcessToNetwork(null)
-        } catch (_: Exception) { }
-
-        activeCallback?.let { cb ->
+        } catch (_: Exception) {
+        }
+        // 步驟十一 Sub-step 7：先清空 activeCallback 再 unregister，
+        // 避免 unregister 觸發的 onLost 被誤判為「連線中斷」。
+        val cb = activeCallback
+        activeCallback = null
+        if (cb != null) {
             try {
                 cm.unregisterNetworkCallback(cb)
-            } catch (_: Exception) { }
+            } catch (_: Exception) {
+            }
         }
-        activeCallback = null
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
@@ -150,7 +154,8 @@ class WifiJoinManager(context: Context) {
                 // 綁定 process，讓 Dart 端 Socket.connect 走此 Wi-Fi
                 try {
                     cm.bindProcessToNetwork(network)
-                } catch (_: Exception) { }
+                } catch (_: Exception) {
+                }
                 mainHandler.post { onResult("success") }
             }
 
@@ -162,7 +167,12 @@ class WifiJoinManager(context: Context) {
             }
 
             override fun onLost(network: Network) {
-                // 認證失敗或中斷：由 Dart 可達性檢查與 forget 作為兜底
+                // 步驟十一 Sub-step 7：連線中斷 → 通知 Dart 做級聯清理。
+                // 主動 forget 時 cancelActive() 已先將 activeCallback 設為 null。
+                if (activeCallback === this) {
+                    activeCallback = null
+                    mainHandler.post { onWifiLost?.invoke() }
+                }
             }
         }
 
@@ -225,6 +235,21 @@ class WifiJoinManager(context: Context) {
                 if (currentSsid == targetQuoted) {
                     if (!completed.compareAndSet(false, true)) return
                     mainHandler.post { onResult("success") }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                // 步驟十一 Sub-step 7：目標網路中斷。
+                if (completed.get() && activeCallback === this) {
+                    val currentSsid = try {
+                        wifiManager.connectionInfo?.ssid ?: ""
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    if (currentSsid != targetQuoted) {
+                        activeCallback = null
+                        mainHandler.post { onWifiLost?.invoke() }
+                    }
                 }
             }
         }

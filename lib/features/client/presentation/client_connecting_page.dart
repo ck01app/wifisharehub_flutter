@@ -1,33 +1,37 @@
 // lib/features/client/presentation/client_connecting_page.dart
 //
-// Client Connecting / Connected 頁（步驟十狀態機版）。
+// Client Connecting / Connected 頁（步驟十狀態機 + 步驟十一 Sub-step 7 VPN）。
 //
 // 狀態機（由 wifiJoinControllerProvider 驅動）：
-//   idle      → 顯示 spinner（post-frame 會自動 join）
-//   joining   → 顯示 spinner，返回鍵暫時封鎖
-//   connected → Connected HH:MM:SS + SSID/Proxy 資訊框 + Disconnect
-//   failed    → 錯誤訊息 + Retry（主要）+ Back（次要）
+//   idle → 顯示 spinner（post-frame 會自動 join）
+//   joining → 顯示 spinner，返回鍵暫時封鎖
+//   connected → Connected HH:MM:SS + 雙維度狀態列 + SSID/Proxy 資訊框 + Disconnect
+//   failed → 錯誤訊息 + Retry（主要）+ Back（次要）
+//
+// VPN 子狀態（步驟十一 Sub-step 7）：
+//   connected 後自動啟動本地 VPN；狀態由 VpnTunnelEvent 驅動，
+//   以「via host VPN / via host network」×「all apps / some apps only」呈現。
 //
 // 系統返回鍵（PopScope）：
-//   failed    → 正常 pop 回掃描頁（掃描頁會自動 rescan）
-//   connected → 等同 Disconnect：forget → clear → go(home)
-//   joining   → 封鎖（避免半完成狀態）
+//   failed → 正常 pop 回掃描頁（掃描頁會自動 rescan）
+//   connected → 等同 Disconnect：停 VPN → forget → clear → go(home)
+//   joining → 封鎖（避免半完成狀態）
 //
-// Disconnect 級聯：forget Wi-Fi → clear(payload) → go(home)。
-// 步驟十一會在最前面插入「停 VPN／代理」。
-//
-// 計時器於進入 connected 狀態時啟動，離開時停止；
-// 起點使用 controller 給的 connectedAt（proxy 可達性通過的瞬間），
-// 而非頁面進入時間。
+// 級聯清理順序（設計約束 #27/#29）：
+//   取消 VPN/Wi-Fi 事件訂閱 → stop VPN → forget Wi-Fi → clear(payload) → 導航。
+//   任一步失敗不阻塞後續。
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-
+import 'package:wifisharehub/core/constants/proxy_constants.dart';
+import 'package:wifisharehub/core/wifi/wifi_event_monitor.dart';
 import 'package:wifisharehub/core/wifi/wifi_join_service.dart';
 import 'package:wifisharehub/features/client/application/client_payload_controller.dart';
+import 'package:wifisharehub/features/client/application/vpn_tunnel_service.dart';
 import 'package:wifisharehub/features/client/application/wifi_join_controller.dart';
 import 'package:wifisharehub/features/shared/domain/wifi_share_payload.dart';
 import 'package:wifisharehub/router/routes.dart';
@@ -42,21 +46,24 @@ class ClientConnectingPage extends ConsumerStatefulWidget {
 
 class _ClientConnectingPageState extends ConsumerState<ClientConnectingPage> {
   ProviderSubscription<WifiJoinState>? _joinSub;
+  StreamSubscription<VpnTunnelEvent>? _vpnSub;
+  StreamSubscription<void>? _wifiLostSub;
   Timer? _ticker;
   Duration _elapsed = Duration.zero;
   bool _busy = false;
 
+  /// 是否已送出 VPN 啟動請求（避免重複啟動）。
+  bool _vpnStartIssued = false;
+  VpnTunnelState _vpnState = VpnTunnelState.idle;
+  String? _vpnDetail;
+
   @override
   void initState() {
     super.initState();
-
-    // 監聽連線狀態轉換，管理計時器
-    _joinSub = ref.listenManual<WifiJoinState>(
+    _joinSub = ref.listenManual(
       wifiJoinControllerProvider,
       _onJoinStateChanged,
     );
-
-    // 第一幀後觸發 join（避免在 initState 內修改 provider）
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _startJoinIfNeeded();
     });
@@ -65,21 +72,28 @@ class _ClientConnectingPageState extends ConsumerState<ClientConnectingPage> {
   @override
   void dispose() {
     _joinSub?.close();
+    _vpnSub?.cancel();
+    _wifiLostSub?.cancel();
     _ticker?.cancel();
     super.dispose();
   }
 
   // ── 狀態機 ──────────────────────────────────────────────
-
   void _onJoinStateChanged(WifiJoinState? prev, WifiJoinState next) {
     final wasConnected = prev?.phase == WifiJoinPhase.connected;
     final isConnected = next.phase == WifiJoinPhase.connected;
-
     if (!wasConnected && isConnected && next.connectedAt != null) {
       _startTicker(next.connectedAt!);
+      unawaited(_onConnected());
     } else if (wasConnected && !isConnected) {
       _stopTicker();
+      _stopMonitoring();
     }
+  }
+
+  Future<void> _onConnected() async {
+    _subscribeWifiLost();
+    await _startVpnIfNeeded();
   }
 
   void _startJoinIfNeeded() {
@@ -109,29 +123,159 @@ class _ClientConnectingPageState extends ConsumerState<ClientConnectingPage> {
     _elapsed = Duration.zero;
   }
 
+  // ── VPN 啟動與監控 ───────────────────────────────────────
+  Future<void> _startVpnIfNeeded() async {
+    if (_vpnStartIssued) return;
+    final payload = ref.read(clientPayloadProvider);
+    if (payload == null) return;
+    _vpnStartIssued = true;
+
+    if (mounted) {
+      setState(() {
+        _vpnState = VpnTunnelState.connecting;
+        _vpnDetail = null;
+      });
+    }
+
+    final service = ref.read(vpnTunnelServiceProvider);
+    _vpnSub?.cancel();
+    _vpnSub = service.events.listen(_onVpnEvent, onError: (_) {});
+
+    try {
+      await service.start(
+        hostIp: payload.proxyIp,
+        socks5Port: kDefaultSocks5Port,
+      );
+    } on VpnTunnelException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _vpnState = VpnTunnelState.failed;
+        _vpnDetail = e.code;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _vpnState = VpnTunnelState.failed;
+        _vpnDetail = 'tunnelFailed';
+      });
+    }
+  }
+
+  void _onVpnEvent(VpnTunnelEvent event) {
+    if (!mounted) return;
+    switch (event.state) {
+      case VpnTunnelState.active:
+        setState(() {
+          _vpnState = VpnTunnelState.active;
+          _vpnDetail = null;
+        });
+      case VpnTunnelState.failed:
+        setState(() {
+          _vpnState = VpnTunnelState.failed;
+          _vpnDetail = event.detail ?? 'tunnelFailed';
+        });
+      case VpnTunnelState.revoked:
+        unawaited(
+          _cascadeCleanup(
+            snackbarMessage: 'Connection lost. Returning to home…',
+          ),
+        );
+      case VpnTunnelState.connecting:
+        setState(() => _vpnState = VpnTunnelState.connecting);
+      case VpnTunnelState.idle:
+      case VpnTunnelState.stopped:
+        break;
+    }
+  }
+
+  void _subscribeWifiLost() {
+    if (!Platform.isAndroid) return;
+    _wifiLostSub?.cancel();
+    _wifiLostSub = const WifiEventMonitor().lost.listen(
+          (_) {
+        unawaited(
+          _cascadeCleanup(
+            snackbarMessage: 'Connection lost. Returning to home…',
+          ),
+        );
+      },
+      onError: (_) {},
+    );
+  }
+
+  void _stopMonitoring() {
+    _vpnSub?.cancel();
+    _vpnSub = null;
+    _wifiLostSub?.cancel();
+    _wifiLostSub = null;
+  }
+
+  // ── 級聯清理 ────────────────────────────────────────────
   Future<void> _disconnectAndGoHome() async {
     if (_busy) return;
     setState(() => _busy = true);
-
-    // 級聯清理：forget Wi-Fi → clear(payload) → 導航
-    final payload = ref.read(clientPayloadProvider);
-    if (payload != null) {
-      await ref.read(wifiJoinControllerProvider.notifier).forget(payload.ssid);
+    try {
+      _stopMonitoring();
+      try {
+        await ref.read(vpnTunnelServiceProvider).stop();
+      } catch (_) {
+        // 任一步失敗不阻塞後續
+      }
+      final payload = ref.read(clientPayloadProvider);
+      if (payload != null) {
+        try {
+          await ref
+              .read(wifiJoinControllerProvider.notifier)
+              .forget(payload.ssid);
+        } catch (_) {
+          // HyperOS 可能失敗；忽略
+        }
+      }
+      ref.read(clientPayloadProvider.notifier).clear();
+    } finally {
+      _stopTicker();
     }
-    ref.read(clientPayloadProvider.notifier).clear();
-
     if (!mounted) return;
+    context.go(AppRoutes.homePath);
+  }
+
+  Future<void> _cascadeCleanup({required String snackbarMessage}) async {
+    if (_busy) return;
+    _busy = true;
+    try {
+      _stopMonitoring();
+      try {
+        await ref.read(vpnTunnelServiceProvider).stop();
+      } catch (_) {}
+      final payload = ref.read(clientPayloadProvider);
+      if (payload != null) {
+        try {
+          await ref
+              .read(wifiJoinControllerProvider.notifier)
+              .forget(payload.ssid);
+        } catch (_) {}
+      }
+      ref.read(clientPayloadProvider.notifier).clear();
+    } finally {
+      _stopTicker();
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(snackbarMessage)),
+    );
     context.go(AppRoutes.homePath);
   }
 
   Future<void> _retry() async {
     final payload = ref.read(clientPayloadProvider);
     if (payload == null) return;
+    _vpnStartIssued = false;
+    _vpnState = VpnTunnelState.idle;
+    _vpnDetail = null;
     await ref.read(wifiJoinControllerProvider.notifier).join(payload);
   }
 
   // ── 格式化與訊息 ────────────────────────────────────────
-
   String _formatDuration(Duration d) {
     final h = d.inHours.toString().padLeft(2, '0');
     final m = (d.inMinutes % 60).toString().padLeft(2, '0');
@@ -164,21 +308,17 @@ class _ClientConnectingPageState extends ConsumerState<ClientConnectingPage> {
     }
   }
 
-  // ── Build ───────────────────────────────────────────────
-
+  // ── Build ──────────────────────────────────────────────
   @override
   Widget build(BuildContext context) {
     final payload = ref.watch(clientPayloadProvider);
     final joinState = ref.watch(wifiJoinControllerProvider);
-
     if (payload == null) {
       return _buildNoPayload();
     }
-
     final phase = joinState.phase;
     final canPop = phase == WifiJoinPhase.failed;
-
-    return PopScope<Object?>(
+    return PopScope(
       canPop: canPop,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
@@ -250,8 +390,7 @@ class _ClientConnectingPageState extends ConsumerState<ClientConnectingPage> {
       children: [
         Row(
           children: [
-            const Icon(Icons.check_circle,
-                color: Colors.greenAccent, size: 20),
+            const Icon(Icons.check_circle, color: Colors.greenAccent, size: 20),
             const SizedBox(width: 8),
             Text(
               'Connected ${_formatDuration(_elapsed)}',
@@ -263,6 +402,8 @@ class _ClientConnectingPageState extends ConsumerState<ClientConnectingPage> {
             ),
           ],
         ),
+        const SizedBox(height: 10),
+        _buildVpnStatusBar(payload),
         const SizedBox(height: 20),
         _buildInfoBox(
           ssid: payload.ssid,
@@ -285,9 +426,120 @@ class _ClientConnectingPageState extends ConsumerState<ClientConnectingPage> {
     );
   }
 
+  Widget _buildVpnStatusBar(WifiSharePayload payload) {
+    final prefix = payload.hostVpnActive ? 'via host VPN' : 'via host network';
+    final (String text, bool showInfo) = switch (_vpnState) {
+      VpnTunnelState.active => ('$prefix · all apps', false),
+      VpnTunnelState.failed || VpnTunnelState.revoked =>
+      ('$prefix · some apps only', true),
+      VpnTunnelState.connecting ||
+      VpnTunnelState.idle ||
+      VpnTunnelState.stopped =>
+      ('$prefix · starting all-app tunnel…', false),
+    };
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1E222B),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: showInfo
+              ? Colors.orangeAccent.withValues(alpha: 0.4)
+              : Colors.blueAccent.withValues(alpha: 0.2),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            showInfo ? Icons.info_outline : Icons.swap_vert_circle_outlined,
+            size: 16,
+            color: showInfo ? Colors.orangeAccent : Colors.blueAccent,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: const TextStyle(fontSize: 12, color: Colors.grey),
+            ),
+          ),
+          if (showInfo)
+            InkWell(
+              onTap: _showVpnFallbackSheet,
+              borderRadius: BorderRadius.circular(12),
+              child: const Padding(
+                padding: EdgeInsets.all(4),
+                child: Icon(
+                  Icons.info_outline,
+                  size: 18,
+                  color: Colors.orangeAccent,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  void _showVpnFallbackSheet() {
+    final reason = switch (_vpnDetail) {
+      'userDenied' =>
+      'VPN permission was denied. Android will route only apps that honor '
+          'system proxy settings.',
+      _ => 'All-app tunnel could not start. Android will route only apps that '
+          'honor system proxy settings.',
+    };
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF1E222B),
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Some apps only',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  reason,
+                  style: const TextStyle(fontSize: 13, color: Colors.grey),
+                ),
+                const SizedBox(height: 20),
+                SizedBox(
+                  height: 44,
+                  child: ElevatedButton(
+                    onPressed: () {
+                      Navigator.of(sheetContext).pop();
+                      unawaited(
+                        ref.read(vpnTunnelServiceProvider).openVpnSettings(),
+                      );
+                    },
+                    child: const Text('Open Settings'),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                SizedBox(
+                  height: 44,
+                  child: OutlinedButton(
+                    onPressed: () => Navigator.of(sheetContext).pop(),
+                    child: const Text('Close'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildFailed(WifiJoinResult? result) {
-    final message =
-    result == null ? 'Unknown error.' : _failureMessage(result);
+    final message = result == null ? 'Unknown error.' : _failureMessage(result);
     return Column(
       mainAxisAlignment: MainAxisAlignment.center,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -336,8 +588,11 @@ class _ClientConnectingPageState extends ConsumerState<ClientConnectingPage> {
             mainAxisAlignment: MainAxisAlignment.center,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Icon(Icons.warning_amber_outlined,
-                  size: 64, color: Colors.orangeAccent),
+              const Icon(
+                Icons.warning_amber_outlined,
+                size: 64,
+                color: Colors.orangeAccent,
+              ),
               const SizedBox(height: 16),
               const Text(
                 'No active payload.',
@@ -377,8 +632,7 @@ class _ClientConnectingPageState extends ConsumerState<ClientConnectingPage> {
             thickness: 1,
             color: Colors.white.withValues(alpha: 0.06),
           ),
-          _InfoRow(
-              icon: Icons.settings_ethernet, label: 'Proxy', value: proxy),
+          _InfoRow(icon: Icons.settings_ethernet, label: 'Proxy', value: proxy),
         ],
       ),
     );
