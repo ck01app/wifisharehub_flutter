@@ -55,6 +55,7 @@ class Socks5ProxyServer(
     private val eventLoopGroup: EventLoopGroup,
     private val clientTracker: ClientTracker,
     private val bindIp: String,
+    private val advertiseIp: String = bindIp,
     private val bindPort: Int = 1080,
     private val context: Context,
 ) {
@@ -273,7 +274,7 @@ class Socks5ProxyServer(
                 DefaultSocks5CommandResponse(
                     Socks5CommandStatus.SUCCESS,
                     Socks5AddressType.IPv4,
-                    bindIp,
+                    advertiseIp,
                     boundPort,
                 )
             )
@@ -366,6 +367,7 @@ class Socks5ProxyServer(
 
             val payload = ByteBufUtil.readBytes(ctx.alloc(), content, content.readableBytes())
             val dstSocketAddr = InetSocketAddress(dstAddr, dstPort)
+            Log.d(TAG, "UDP client->target: $dstSocketAddr (${content.readableBytes()}b)")
 
             ctx.writeAndFlush(DatagramPacket(payload, dstSocketAddr)).addListener { f ->
                 if (!f.isSuccess) {
@@ -379,6 +381,7 @@ class Socks5ProxyServer(
             sender: InetSocketAddress,
             content: ByteBuf,
         ) {
+            Log.d(TAG, "UDP target->client: $sender (${content.readableBytes()}b)")
             val clientUdpAddr = lastClientUdpAddr
             if (clientUdpAddr == null) {
                 Log.w(TAG, "No client UDP address recorded yet, dropping response")

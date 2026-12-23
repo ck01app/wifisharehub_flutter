@@ -125,7 +125,7 @@ class ProxyService : Service() {
                                 eventLoopGroup = group,
                                 clientTracker = tracker,
                                 bindIp = "0.0.0.0",
-                                bindPort = SOCKS5_PORT,
+                                advertiseIp = info.ip,
                                 context = applicationContext,
                             )
                             if (socks.start()) {
